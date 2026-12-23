@@ -191,8 +191,12 @@ fn replace_special_chars(s: &[u8]) -> Vec<u8> {
 impl MountInfo {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin"))]
     fn new(file_name: &str, raw: &[&[u8]]) -> Option<Self> {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::ffi::OsStringExt;
+
+        let decode_string = |bytes: &[u8]| {
+            String::from_utf8(replace_special_chars(bytes))
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        };
 
         let (dev_name, fs_type, mount_root, mount_dir, mount_option) = match file_name {
             // spell-checker:ignore (word) noatime
@@ -207,16 +211,16 @@ impl MountInfo {
                     + FIELDS_OFFSET
                     + 1;
                 (
-                    String::from_utf8_lossy(raw[after_fields + 1]).to_string(),
-                    String::from_utf8_lossy(raw[after_fields]).to_string(),
-                    OsStr::from_bytes(raw[3]).to_owned(),
+                    decode_string(raw[after_fields + 1]),
+                    decode_string(raw[after_fields]),
+                    OsString::from_vec(replace_special_chars(raw[3])),
                     OsString::from_vec(replace_special_chars(raw[4])),
                     String::from_utf8_lossy(raw[5]).to_string(),
                 )
             }
             LINUX_MTAB => (
-                String::from_utf8_lossy(raw[0]).to_string(),
-                String::from_utf8_lossy(raw[2]).to_string(),
+                decode_string(raw[0]),
+                decode_string(raw[2]),
                 OsString::new(),
                 OsString::from_vec(replace_special_chars(raw[1])),
                 String::from_utf8_lossy(raw[3]).to_string(),
@@ -1117,6 +1121,78 @@ mod tests {
             info.mount_dir,
             crate::os_str_from_bytes(b"/mnt/some- -dir-\xf3").unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn test_mountinfo_fields_special_chars() {
+        let info = MountInfo::new(
+            LINUX_MOUNTINFO,
+            &br"317 61 7:0 /sub\040a\011b\012c\134d /mnt rw,relatime shared:641 - fuse.my\040t\011y\012p\134e /dev/disk\040a\011b\012c\134d rw"
+                .split(|c| *c == b' ')
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        assert_eq!(info.mount_root, "/sub a\tb\nc\\d");
+        assert_eq!(info.fs_type, "fuse.my t\ty\np\\e");
+        assert_eq!(info.dev_name, "/dev/disk a\tb\nc\\d");
+
+        let info = MountInfo::new(
+            LINUX_MTAB,
+            &br"/dev/disk\040a\011b\012c\134d /mnt fuse.my\040t\011y\012p\134e rw,relatime 0 0"
+                .split(|c| *c == b' ')
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        assert_eq!(info.dev_name, "/dev/disk a\tb\nc\\d");
+        assert_eq!(info.fs_type, "fuse.my t\ty\np\\e");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn test_mountinfo_fields_escaped_backslash_digits() {
+        let info = MountInfo::new(
+            LINUX_MOUNTINFO,
+            &br"317 61 7:0 /sub\134012 /mnt rw,relatime shared:641 - fuse.x\134040 /dev/x\134011 rw"
+                .split(|c| *c == b' ')
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        assert_eq!(info.mount_root, r"/sub\012");
+        assert_eq!(info.fs_type, r"fuse.x\040");
+        assert_eq!(info.dev_name, r"/dev/x\011");
+
+        let info = MountInfo::new(
+            LINUX_MTAB,
+            &br"/dev/x\134012 /mnt fuse.x\134134 rw,relatime 0 0"
+                .split(|c| *c == b' ')
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        assert_eq!(info.dev_name, r"/dev/x\012");
+        assert_eq!(info.fs_type, r"fuse.x\134");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn test_mountinfo_root_and_dev_name_non_unicode() {
+        let info = MountInfo::new(
+            LINUX_MOUNTINFO,
+            &b"317 61 7:0 /root-\\040-\xf3 /mnt rw,relatime shared:641 - ext4 /dev/disk-\\040-\xc0 rw"
+                .split(|c| *c == b' ')
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            info.mount_root,
+            crate::os_str_from_bytes(b"/root- -\xf3").unwrap()
+        );
+        assert_eq!(info.dev_name, "/dev/disk- -\u{FFFD}");
     }
 
     #[test]
